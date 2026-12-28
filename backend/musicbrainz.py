@@ -5,11 +5,20 @@ Rate limit: MusicBrainz allows 1 request/second from the same IP.
 All calls go through _rate_limited_get() which enforces a 1.1-second
 minimum interval using an asyncio.Lock + timestamp. The lock serialises
 concurrent callers so bursts never violate the limit.
+
+The web app and the MCP server are separate processes in the same container,
+and each imports this module, so the asyncio lock alone only limits one of
+them. _reserve_slot() shares the schedule between processes through a small
+file under flock: each caller books the next free 1.1 s slot, then sleeps until
+it. Without it a refresh started from the MCP connector while the scheduled
+refresh worker was running could send ~1.8 requests/second.
 """
 
 import asyncio
 import difflib
+import fcntl
 import logging
+import os
 import re
 import time
 
@@ -25,6 +34,44 @@ _MIN_INTERVAL = 1.1  # seconds — MB policy is 1/sec; small buffer avoids edge 
 # Module-level state; works correctly inside a single FastAPI process / event loop.
 _lock: asyncio.Lock | None = None
 _last_call: float = 0.0
+
+
+# Shared by every process in the container (all see the same /tmp).
+_SLOT_FILE = os.environ.get("DIGARR_MB_SLOT_FILE", "/tmp/digarr-musicbrainz.slot")
+
+
+def _reserve_slot() -> float:
+    """Book the next free request slot across processes; return seconds to wait.
+
+    Holds the file lock only for a read and a write, never across the sleep or
+    the request. Uses wall-clock time because monotonic clocks are not
+    comparable between processes. Falls back to no extra wait if the file
+    cannot be used, leaving the in-process limit in force.
+    """
+    try:
+        fd = os.open(_SLOT_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        logger.warning("MusicBrainz slot file unavailable (%s); limiting per process only", exc)
+        return 0.0
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = os.read(fd, 64).decode(errors="ignore").strip()
+        try:
+            last = float(raw)
+        except ValueError:
+            last = 0.0
+        now = time.time()
+        # A slot far in the future means a clock jump; don't stall on it.
+        if last - now > 60:
+            last = 0.0
+        slot = max(now, last + _MIN_INTERVAL)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, repr(slot).encode())
+        return max(0.0, slot - now)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _get_lock() -> asyncio.Lock:
@@ -50,6 +97,9 @@ async def _rate_limited_get(url: str, params: dict, tries: int = 3) -> dict | No
             elapsed = time.monotonic() - _last_call
             if elapsed < _MIN_INTERVAL:
                 await asyncio.sleep(_MIN_INTERVAL - elapsed)
+            wait = _reserve_slot()
+            if wait > 0:
+                await asyncio.sleep(wait)
             _last_call = time.monotonic()
 
             try:
