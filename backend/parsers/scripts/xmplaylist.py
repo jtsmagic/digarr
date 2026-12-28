@@ -23,6 +23,7 @@ served in exactly the same <article> markup, so title/artist alone cannot tell
 them apart. See _TRACK_EVIDENCE below.
 """
 import html
+import json
 import re
 
 from parsers.text import fetch_raw_html
@@ -53,6 +54,34 @@ _TRACK_EVIDENCE = re.compile(
 )
 
 
+# Since 2026-12-26 the page no longer gives each artist its own <li>: the heading
+# carries one comma-joined string ("Carmen Miranda, Andrews Sisters"), which cannot
+# be split safely ("Earth, Wind & Fire"). The page's embedded data payload still has
+# the real list, keyed by track id:
+#   track:$R[82]={id:"DH8K-9QWP",title:"Big Boy (43)",artists:$R[83]=["Ray McKinley v","Imogene Lynn"]}
+# and every <article> links to /station/<station>/track/<id>, which ties the two up.
+_JS_STR = r'"(?:[^"\\]|\\.)*"'
+_PAYLOAD_TRACK = re.compile(
+    r'track:\$R\[\d+\]=\{id:"([^"]+)",title:' + _JS_STR
+    + r',artists:\$R\[\d+\]=\[((?:' + _JS_STR + r',?)*)\]\}'
+)
+_ARTICLE_TRACK_ID = re.compile(r'href="/station/[^"/]+/track/([^"/?#]+)"')
+
+
+def _js_string(literal: str) -> str:
+    try:
+        return json.loads(literal)
+    except ValueError:
+        return literal[1:-1]
+
+
+def _payload_artists(page_html: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for track_id, artists_src in _PAYLOAD_TRACK.findall(page_html):
+        out.setdefault(track_id, [_js_string(a) for a in re.findall(_JS_STR, artists_src)])
+    return out
+
+
 def _strip_tags(fragment: str) -> str:
     return html.unescape(re.sub(r"<!--.*?-->", "", re.sub(r"<[^>]+>", "", fragment))).strip()
 
@@ -65,18 +94,30 @@ async def parse(url: str) -> list[dict]:
     )
     feed_html = feed_match.group(0) if feed_match else page_html
 
+    payload_artists = _payload_artists(page_html)
+
     tracks = []
     for art_html in re.findall(r"<article\b.*?</article>", feed_html, re.S):
         title_m = re.search(r"<h3[^>]*>(.*?)</h3>", art_html, re.S)
-        artists_ul_m = re.search(r'<ul[^>]*-artists"[^>]*>(.*?)</ul>', art_html, re.S)
-        if not title_m or not artists_ul_m:
+        if not title_m:
             continue
 
         if not _TRACK_EVIDENCE.search(art_html):
             continue
 
-        title = _strip_tags(title_m.group(1))
-        artists = [_strip_tags(li) for li in re.findall(r"<li[^>]*>(.*?)</li>", artists_ul_m.group(1), re.S)]
+        artists_ul_m = re.search(r'<ul[^>]*-artists"[^>]*>(.*?)</ul>', art_html, re.S)
+        if artists_ul_m:
+            # Old markup (before 2026-12-26): one <li> per artist.
+            artists = [_strip_tags(li) for li in re.findall(r"<li[^>]*>(.*?)</li>", artists_ul_m.group(1), re.S)]
+        else:
+            id_m = _ARTICLE_TRACK_ID.search(art_html)
+            artists = payload_artists.get(id_m.group(1), []) if id_m else []
+            if not artists:
+                # No reliable artist list: skip rather than split the joined string.
+                continue
+
+        # New markup nests the artist line in a <span> inside the <h3>.
+        title = _strip_tags(re.sub(r"<span\b.*?</span>", "", title_m.group(1), flags=re.S))
         artists = [strip_credit_suffix(a) for a in artists]
         artists = [a for a in artists if a]
         if not title or not artists:
