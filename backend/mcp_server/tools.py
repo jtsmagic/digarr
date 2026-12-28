@@ -9,11 +9,15 @@ Reuses main.py's functions directly — no HTTP calls between this process and
 the main app. Reads (playlists, config, library cache) go straight to the
 shared SQLite DB / config.json on disk. Most actions (refresh, sync) call the
 same async functions the web UI's routes call, awaited synchronously and
-returned in one response. import_playlist is the exception: adding many new
-artists to Lidarr is sequential and can take minutes, which is long enough to
-trip client/proxy timeouts over the remote MCP transport, so it's fired off
-as a background task (like the web UI's /api/import/start) and paired with
-get_import_status for polling.
+returned in one response. import_playlist and refresh_playlist are the
+exceptions: adding many new artists to Lidarr (and, on refresh, a MusicBrainz
+lookup per track at 1.1 s each) is sequential and can take minutes, long
+enough to trip client/proxy timeouts over the remote MCP transport. Worse, a
+timed-out tool call cancels the awaited coroutine, so a refresh awaited inline
+was abandoned half done and never recorded last_refreshed_at. Both are fired
+off as background tasks (like the web UI's /api/import/start and
+/api/playlists/{id}/refresh) and paired with get_import_status /
+get_refresh_status for polling.
 """
 import asyncio
 from typing import Optional
@@ -243,8 +247,26 @@ async def append_playlist(
 
 
 async def refresh_playlist(playlist_id: int) -> dict:
-    """Re-fetch a playlist's original source and add any new artists/tracks found."""
-    return await _unwrap(digarr._do_refresh_playlist(playlist_id))
+    """Re-fetch a playlist's original source and add any new artists/tracks found.
+
+    Runs in the background and returns immediately with a job_id and status
+    "running" (or the already-running job, if one exists for this playlist).
+    Poll get_refresh_status(playlist_id) until status is "done" or "error".
+    """
+    # The web route's function: records the job in refresh_jobs and starts it as
+    # a task that is not tied to this tool call, so a client timeout can't cancel it.
+    return await _unwrap(digarr.refresh_playlist(playlist_id))
+
+
+def get_refresh_status(playlist_id: int) -> dict:
+    """Poll the latest refresh job for a playlist started by refresh_playlist (or the
+    web UI). status is "running", "done", or "error"; once done, result holds new
+    artists, Lidarr results and media-server sync results; on error, error says why."""
+    job = digarr.db_load_refresh_job(playlist_id)
+    if not job:
+        raise ValueError(f"No refresh job found for playlist {playlist_id}")
+    pl = digarr.get_playlist(playlist_id) or {}
+    return {**job, "playlist_id": playlist_id, "last_refreshed_at": pl.get("last_refreshed_at")}
 
 
 async def delete_playlist(playlist_id: int) -> dict:
@@ -303,6 +325,7 @@ ALL_TOOLS = [
     replace_playlist,
     append_playlist,
     refresh_playlist,
+    get_refresh_status,
     delete_playlist,
     sync_playlist,
     sync_all,
